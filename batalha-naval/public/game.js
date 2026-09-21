@@ -9,6 +9,8 @@ const state = {
   ownBoard: null,          // board próprio (unidades)
   units: [],
   shots: null,             // tiros que EU dei no inimigo (12x12)
+  reveals: {},             // "row,col" -> { hasUnit, type } (reconhecimento)
+  placement: { queue: [], horizontal: true, preview: [], valid: false, sent: false },
   selectedFighterId: null,
   validMoves: [],
   attackMode: 'shot',      // 'shot' | 'bomb_2x2' | 'reveal'
@@ -21,7 +23,24 @@ const screens = {
   game: document.getElementById('game')
 };
 
+// Ordem e tamanhos da frota (espelha o servidor)
+const FLEET = [
+  ['porta_avioes', 5], ['encouracado', 4], ['cruzador', 3], ['submarino', 3], ['destroier', 2],
+  ['bombardeiro', 1], ['bombardeiro', 1], ['caca', 1], ['caca', 1], ['recon', 1]
+];
+const UNIT_NAMES = {
+  porta_avioes: 'Porta-Aviões', encouracado: 'Encouraçado', cruzador: 'Cruzador',
+  submarino: 'Submarino', destroier: 'Destróier', bombardeiro: 'Bombardeiro',
+  caca: 'Caça', recon: 'Reconhecimento'
+};
+
 const els = {
+  placementPanel: document.getElementById('placement-panel'),
+  placeNext: document.getElementById('place-next'),
+  btnRotate: document.getElementById('btn-rotate'),
+  btnAuto: document.getElementById('btn-auto'),
+  btnClear: document.getElementById('btn-clear'),
+  btnReady: document.getElementById('btn-ready'),
   btnCreate: document.getElementById('btn-create'),
   btnJoin: document.getElementById('btn-join'),
   inputCode: document.getElementById('input-code'),
@@ -234,6 +253,8 @@ function createBoardGrid(container, isOwn) {
 
       if (isOwn) {
         cell.addEventListener('click', () => onOwnCellClick(r, c));
+        cell.addEventListener('mouseenter', () => onOwnCellHover(r, c));
+        cell.addEventListener('mouseleave', () => clearPlacePreview());
       } else {
         cell.addEventListener('click', () => onEnemyCellClick(r, c));
         cell.addEventListener('mouseenter', () => onEnemyCellHover(r, c));
@@ -286,7 +307,122 @@ function renderOwnBoard() {
     if (state.validMoves.some(p => p.row === r && p.col === c)) {
       cell.classList.add('valid-move');
     }
+
+    // Preview do posicionamento
+    if (state.placement.preview.some(p => p.row === r && p.col === c)) {
+      cell.classList.add(state.placement.valid ? 'place-ok' : 'place-bad');
+    }
   });
+}
+
+// ============== POSICIONAMENTO ==============
+function startPlacement() {
+  state.ownBoard = Array.from({ length: 12 }, () => Array(12).fill(null));
+  state.units = [];
+  state.reveals = {};
+  state.placement = { queue: FLEET.slice(), horizontal: true, preview: [], valid: false, sent: false };
+  els.placementPanel.style.display = 'flex';
+  updatePlacementUI();
+  renderOwnBoard();
+  renderEnemyBoard();
+}
+
+function updatePlacementUI() {
+  const pl = state.placement;
+  if (pl.sent) {
+    els.placeNext.textContent = 'Aguardando o oponente...';
+  } else if (pl.queue.length) {
+    const [type, size] = pl.queue[0];
+    els.placeNext.textContent =
+      `Posicione: ${UNIT_NAMES[type]} (${size}) — ${pl.horizontal ? 'horizontal' : 'vertical'}`;
+  } else {
+    els.placeNext.textContent = 'Frota completa! Clique em Pronto.';
+  }
+  els.btnReady.disabled = pl.sent || pl.queue.length > 0;
+  [els.btnRotate, els.btnAuto, els.btnClear].forEach(b => { b.disabled = pl.sent; });
+}
+
+function placementCells(row, col) {
+  const pl = state.placement;
+  if (!pl.queue.length) return [];
+  const size = pl.queue[0][1];
+  return Array.from({ length: size }, (_, i) => ({
+    row: pl.horizontal ? row : row + i,
+    col: pl.horizontal ? col + i : col
+  }));
+}
+
+function cellsFree(cells) {
+  return cells.length > 0 && cells.every(p =>
+    p.row >= 0 && p.row < 12 && p.col >= 0 && p.col < 12 && !state.ownBoard[p.row][p.col]);
+}
+
+function placeUnit(type, size, cells) {
+  const n = state.units.filter(u => u.type === type).length + 1;
+  const unitId = `${type}-${n}`;
+  cells.forEach(p => { state.ownBoard[p.row][p.col] = { unitId, type, owner: state.playerId }; });
+  state.units.push({ unitId, type, size, hits: 0, positions: cells.map(p => ({ ...p })) });
+}
+
+function onOwnCellHover(row, col) {
+  const pl = state.placement;
+  if (state.phase !== 'placement' || pl.sent) return;
+  pl.preview = placementCells(row, col);
+  pl.valid = cellsFree(pl.preview);
+  renderOwnBoard();
+}
+
+function clearPlacePreview() {
+  if (!state.placement.preview.length) return;
+  state.placement.preview = [];
+  renderOwnBoard();
+}
+
+function placeAt(row, col) {
+  const pl = state.placement;
+  if (pl.sent || !pl.queue.length) return;
+  const cells = placementCells(row, col);
+  if (!cellsFree(cells)) {
+    log('Posição inválida', 'error');
+    return;
+  }
+  const [type, size] = pl.queue.shift();
+  placeUnit(type, size, cells);
+  pl.preview = [];
+  updatePlacementUI();
+  renderOwnBoard();
+}
+
+function autoPlaceFleet() {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    state.ownBoard = Array.from({ length: 12 }, () => Array(12).fill(null));
+    state.units = [];
+    let ok = true;
+    for (const [type, size] of FLEET) {
+      let done = false;
+      for (let t = 0; t < 200 && !done; t++) {
+        const horizontal = Math.random() < 0.5;
+        const row = Math.floor(Math.random() * (horizontal ? 12 : 13 - size));
+        const col = Math.floor(Math.random() * (horizontal ? 13 - size : 12));
+        const cells = Array.from({ length: size }, (_, i) => ({
+          row: horizontal ? row : row + i,
+          col: horizontal ? col + i : col
+        }));
+        if (cellsFree(cells)) {
+          placeUnit(type, size, cells);
+          done = true;
+        }
+      }
+      if (!done) { ok = false; break; }
+    }
+    if (ok) {
+      state.placement.queue = [];
+      state.placement.preview = [];
+      updatePlacementUI();
+      renderOwnBoard();
+      return;
+    }
+  }
 }
 
 // ============== RENDER — TABULEIRO INIMIGO ==============
@@ -312,14 +448,10 @@ function renderEnemyBoard() {
         cell.classList.add('hit');
       } else if (shot.result === 'sunk') {
         cell.classList.add('sunk');
-      } else if (shot.result === 'revealed') {
-        cell.classList.add('revealed');
-        if (shot.hasUnit) {
-          cell.classList.add('has-unit');
-        } else {
-          cell.classList.add('empty');
-        }
       }
+    } else if (state.reveals[`${r},${c}`]) {
+      cell.classList.add('revealed');
+      cell.classList.add(state.reveals[`${r},${c}`].hasUnit ? 'has-unit' : 'empty');
     }
 
     // Preview do bombardeio
@@ -331,6 +463,10 @@ function renderEnemyBoard() {
 
 // ============== MOVIMENTO DE CAÇAS ==============
 function onOwnCellClick(row, col) {
+  if (state.phase === 'placement') {
+    placeAt(row, col);
+    return;
+  }
   if (state.phase !== 'combat') {
     log('Só é possível mover caças na fase de combate', 'error');
     return;
@@ -394,8 +530,8 @@ function onEnemyCellClick(row, col) {
     return;
   }
 
-  // Já atirou nesta célula?
-  if (state.shots?.[row]?.[col]) {
+  // Já atirou nesta célula? (reconhecimento não é bloqueado; bomba é validada no servidor)
+  if (state.attackMode === 'shot' && state.shots?.[row]?.[col]) {
     log('Você já atacou esta célula', 'error');
     return;
   }
@@ -462,8 +598,30 @@ socket.on('playerJoined', ({ code, hostId, guestId, phase }) => {
   createBoardGrid(els.enemyBoard, false);
   state.shots = Array.from({ length: 12 }, () => Array(12).fill(null));
   updateUI();
-  log('Oponente entrou! Iniciando fase de posicionamento.');
-  injectTestFighters(); // temporário
+  log('Oponente entrou! Posicione sua frota.');
+  startPlacement();
+});
+
+socket.on('fleetAccepted', () => {
+  state.placement.sent = true;
+  updatePlacementUI();
+  log('Frota enviada. Aguardando o oponente...', 'success');
+});
+
+socket.on('gameStart', ({ currentTurn }) => {
+  state.phase = 'combat';
+  state.currentTurn = currentTurn;
+  els.placementPanel.style.display = 'none';
+  clearPlacePreview();
+  updateUI();
+  log(currentTurn === state.playerId ? 'Combate iniciado! Você começa.' : 'Combate iniciado! O oponente começa.', 'success');
+});
+
+socket.on('opponentLeft', () => {
+  state.phase = 'finished';
+  updateUI();
+  showSunkBanner('O oponente desconectou. Voltando ao lobby...');
+  setTimeout(() => location.reload(), 3000);
 });
 
 socket.on('validMoves', ({ unitId, positions }) => {
@@ -508,12 +666,17 @@ socket.on('turnChanged', ({ currentTurn }) => {
 socket.on('attackResult', ({ attackType, results, newlySunk, winner }) => {
   // Atualiza o board de shots local
   results.forEach(r => {
-    state.shots[r.row][r.col] = {
-      result: r.result,
-      unitId: r.unitId,
-      type: r.type,
-      hasUnit: r.hasUnit
-    };
+    if (r.result === 'revealed') {
+      state.reveals[`${r.row},${r.col}`] = { hasUnit: r.hasUnit, type: r.type };
+    } else {
+      state.shots[r.row][r.col] = { result: r.result, unitId: r.unitId, type: r.type };
+    }
+  });
+  // Acertos anteriores em unidades afundadas agora também viram 'sunk'
+  (newlySunk || []).forEach(u => {
+    state.shots.forEach(row => row.forEach(shot => {
+      if (shot && shot.unitId === u.unitId) shot.result = 'sunk';
+    }));
   });
 
   renderEnemyBoard();
@@ -554,14 +717,13 @@ socket.on('attackResult', ({ attackType, results, newlySunk, winner }) => {
 // ----- Fui atacado -----
 socket.on('underAttack', ({ attackType, results, newlySunk, winner }) => {
   // Atualiza o próprio board com os hits recebidos (marca sunk se necessário)
-  results.forEach(r => {
-    if (r.result === 'hit' || r.result === 'sunk') {
-      const cell = state.ownBoard?.[r.row]?.[r.col];
-      if (cell) {
-        if (r.result === 'sunk') {
-          cell.sunk = true;
-        }
-      }
+  (newlySunk || []).forEach(u => {
+    const unit = state.units.find(x => x.unitId === u.unitId);
+    if (unit) {
+      unit.positions.forEach(p => {
+        const cell = state.ownBoard?.[p.row]?.[p.col];
+        if (cell) cell.sunk = true;
+      });
     }
   });
 
@@ -609,10 +771,6 @@ socket.on('error', ({ message }) => {
   log(message, 'error');
 });
 
-socket.on('testStateSynced', () => {
-  log('Estado de teste sincronizado com o servidor');
-});
-
 // ============== BOTÕES E MODOS DE ATAQUE ==============
 els.btnCreate.addEventListener('click', () => {
   socket.emit('createRoom');
@@ -628,6 +786,25 @@ els.btnEndTurn.addEventListener('click', () => {
   socket.emit('endTurn');
   clearSelection();
   clearBombPreview();
+});
+
+els.btnRotate.addEventListener('click', () => {
+  state.placement.horizontal = !state.placement.horizontal;
+  updatePlacementUI();
+});
+els.btnAuto.addEventListener('click', autoPlaceFleet);
+els.btnClear.addEventListener('click', () => startPlacement());
+els.btnReady.addEventListener('click', () => {
+  socket.emit('placeFleet', {
+    units: state.units.map(u => ({ type: u.type, positions: u.positions }))
+  });
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'r' || e.key === 'R') && state.phase === 'placement' && !state.placement.sent
+      && document.activeElement.tagName !== 'INPUT') {
+    state.placement.horizontal = !state.placement.horizontal;
+    updatePlacementUI();
+  }
 });
 
 els.btnCancelMove.addEventListener('click', () => {
@@ -651,64 +828,3 @@ document.querySelectorAll('.mode-btn').forEach(btn => {
     log(`Modo de ataque: ${btn.textContent.trim()}`);
   });
 });
-
-// ============== MOCK DE TESTE ==============
-function injectTestFighters() {
-  state.ownBoard = Array.from({ length: 12 }, () => Array(12).fill(null));
-  state.units = [];
-  state.shots = Array.from({ length: 12 }, () => Array(12).fill(null));
-
-  const testUnits = [
-    { unitId: 'caca-1', type: 'caca', row: 5, col: 5, size: 1 },
-    { unitId: 'caca-2', type: 'caca', row: 7, col: 3, size: 1 },
-    { unitId: 'bomb-1', type: 'bombardeiro', row: 4, col: 8, size: 1 },
-    { unitId: 'recon-1', type: 'recon', row: 9, col: 9, size: 1 }
-  ];
-
-  testUnits.forEach(u => {
-    state.ownBoard[u.row][u.col] = {
-      unitId: u.unitId,
-      type: u.type,
-      owner: state.playerId
-    };
-    state.units.push({
-      unitId: u.unitId,
-      type: u.type,
-      size: u.size,
-      hits: 0,
-      positions: [{ row: u.row, col: u.col }]
-    });
-  });
-
-  // Navio de teste (encouraçado)
-  for (let i = 0; i < 4; i++) {
-    state.ownBoard[2][2 + i] = {
-      unitId: 'enc-1',
-      type: 'encouracado',
-      owner: state.playerId
-    };
-  }
-  state.units.push({
-    unitId: 'enc-1',
-    type: 'encouracado',
-    size: 4,
-    hits: 0,
-    positions: [
-      { row: 2, col: 2 }, { row: 2, col: 3 },
-      { row: 2, col: 4 }, { row: 2, col: 5 }
-    ]
-  });
-
-  state.phase = 'combat';
-  state.currentTurn = state.playerId;
-
-  socket.emit('syncTestState', {
-    board: state.ownBoard,
-    units: state.units
-  });
-
-  updateUI();
-  renderOwnBoard();
-  renderEnemyBoard();
-  log('Unidades de teste injetadas. Use os modos de ataque e mova os caças!', 'success');
-}

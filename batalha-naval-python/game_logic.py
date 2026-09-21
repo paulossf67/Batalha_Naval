@@ -357,9 +357,14 @@ class Game:
         if len(positions) != defn["size"]:
             return {"success": False, "message": f"Tamanho incorreto (esperado {defn['size']})"}
 
+        positions = [(int(r), int(c)) for r, c in positions]
         for r, c in positions:
             if not self.is_valid(r, c) or not self.cell_empty(player.board, r, c):
                 return {"success": False, "message": "Posição inválida ou ocupada"}
+        if len(set(positions)) != len(positions) or not self._is_straight_line(positions):
+            return {"success": False, "message": "Unidade deve ocupar células contíguas em linha reta"}
+        if sum(1 for u in player.units if u.type == unit_type) >= defn["max"]:
+            return {"success": False, "message": "Limite deste tipo de unidade atingido"}
 
         unit_id = f"{unit_type}-{len(player.units)+1}"
         unit = Unit(unit_id=unit_id, type=unit_type, size=defn["size"], positions=list(positions))
@@ -368,6 +373,18 @@ class Game:
             player.board[r][c] = {"unit_id": unit_id, "type": unit_type, "owner": player_id}
 
         return {"success": True, "unit_id": unit_id}
+
+    @staticmethod
+    def _is_straight_line(positions: List[Tuple[int, int]]) -> bool:
+        if len(positions) <= 1:
+            return True
+        rows = {r for r, _ in positions}
+        cols = {c for _, c in positions}
+        if len(rows) == 1:
+            return max(cols) - min(cols) == len(positions) - 1
+        if len(cols) == 1:
+            return max(rows) - min(rows) == len(positions) - 1
+        return False
 
     def clear_units(self, player_id: str) -> None:
         """Remove todas as unidades e limpa o board do jogador."""

@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
 const server = http.createServer(app);
@@ -37,24 +38,93 @@ function createEmptyBoard() {
 }
 
 function generateRoomCode() {
-  return Math.random().toString(36).substring(2, 8).toUpperCase();
+  let code;
+  do {
+    code = crypto.randomBytes(4).toString('hex').substring(0, 6).toUpperCase();
+  } while (rooms.has(code));
+  return code;
+}
+
+function createPlayer(id) {
+  return {
+    id,
+    ready: false,
+    board: createEmptyBoard(),        // tabuleiro com as unidades posicionadas
+    shots: createEmptyBoard(),        // tiros que este jogador deu no inimigo
+    reveals: {},                      // "row,col" -> info obtida por reconhecimento
+    units: [],                        // lista de unidades com posições
+    fightersMovedThisTurn: new Set(), // caças que já se moveram neste turno
+    hasAttackedThisTurn: false        // já usou a ação de ataque no turno
+  };
+}
+
+const FLEET_LIMITS = Object.fromEntries(Object.values(UNIT_TYPES).map(t => [t.id, t]));
+const FLEET_SIZE = Object.values(UNIT_TYPES).reduce((n, t) => n + t.max, 0);
+
+/**
+ * Valida e instala a frota enviada por um jogador.
+ * `units`: [{ type, positions: [{row, col}, ...] }]
+ * Retorna { ok: true } ou { ok: false, message }.
+ */
+function installFleet(player, units) {
+  if (!Array.isArray(units) || units.length !== FLEET_SIZE) {
+    return { ok: false, message: 'Frota incompleta' };
+  }
+
+  const board = createEmptyBoard();
+  const placed = [];
+  const counts = {};
+
+  for (const u of units) {
+    const def = FLEET_LIMITS[u && u.type];
+    if (!def) return { ok: false, message: 'Tipo de unidade inválido' };
+    counts[def.id] = (counts[def.id] || 0) + 1;
+    if (counts[def.id] > def.max) return { ok: false, message: `Unidades demais: ${def.name}` };
+
+    const pos = u.positions;
+    if (!Array.isArray(pos) || pos.length !== def.size) {
+      return { ok: false, message: `Tamanho incorreto: ${def.name}` };
+    }
+    for (const p of pos) {
+      if (!p || !Number.isInteger(p.row) || !Number.isInteger(p.col) || !isValidPosition(p.row, p.col)) {
+        return { ok: false, message: 'Posição fora do tabuleiro' };
+      }
+    }
+    const rows = pos.map(p => p.row);
+    const cols = pos.map(p => p.col);
+    const sameRow = rows.every(r => r === rows[0]);
+    const sameCol = cols.every(c => c === cols[0]);
+    const span = (arr) => Math.max(...arr) - Math.min(...arr);
+    const contiguous = pos.length === 1 ||
+      (sameRow && span(cols) === pos.length - 1) ||
+      (sameCol && span(rows) === pos.length - 1);
+    if (!contiguous) return { ok: false, message: `${def.name} deve ser contíguo em linha reta` };
+
+    const unitId = `${def.id}-${counts[def.id]}`;
+    for (const p of pos) {
+      if (board[p.row][p.col] !== null) return { ok: false, message: 'Unidades sobrepostas' };
+      board[p.row][p.col] = { unitId, type: def.id };
+    }
+    placed.push({
+      unitId,
+      type: def.id,
+      size: def.size,
+      hits: 0,
+      positions: pos.map(p => ({ row: p.row, col: p.col }))
+    });
+  }
+
+  player.board = board;
+  player.units = placed;
+  player.ready = true;
+  return { ok: true };
 }
 
 function createRoom(hostId) {
   const code = generateRoomCode();
   const room = {
     code,
-    players: {
-      [hostId]: {
-        id: hostId,
-        ready: false,
-        board: createEmptyBoard(),      // tabuleiro com as unidades posicionadas
-        shots: createEmptyBoard(),      // tiros que este jogador deu no inimigo
-        units: [],                      // lista de unidades com posições
-        fightersMovedThisTurn: new Set(), // IDs dos caças que já se moveram neste turno
-        hasAttackedThisTurn: false      // controla se já usou a ação de ataque no turno
-      }
-    },
+    players: { [hostId]: createPlayer(hostId) },
     hostId,
     guestId: null,
     phase: 'waiting', // waiting | placement | combat | finished
@@ -476,10 +546,12 @@ function validateRevealAttack(player, row, col) {
 
   // Células que serão reveladas: a própria + adjacentes ortogonais (até 5 no total)
   // Mas limitamos a 3 células para não ficar muito forte
-  const candidates = [
-    { row, col },
-    ...getAdjacentPositions(row, col)
-  ].slice(0, 3); // máximo 3 células
+  const adjacent = getAdjacentPositions(row, col);
+  for (let i = adjacent.length - 1; i > 0; i--) { // embaralha para não favorecer uma direção
+    const j = Math.floor(Math.random() * (i + 1));
+    [adjacent[i], adjacent[j]] = [adjacent[j], adjacent[i]];
+  }
+  const candidates = [{ row, col }, ...adjacent.slice(0, 2)]; // máximo 3 células
 
   // Filtra apenas posições válidas (já garantido pelo getAdjacent)
   const cells = candidates.filter(p => isValidPosition(p.row, p.col));
@@ -551,7 +623,7 @@ function executeAttack(room, attackerId, validationResult) {
         ? { hasUnit: true, type: content.type, unitId: content.unitId }
         : { hasUnit: false };
 
-      attacker.shots[row][col] = { result: 'revealed', ...revealed };
+      attacker.reveals[`${row},${col}`] = revealed;
       results.push({ row, col, result: 'revealed', ...revealed });
       continue;
     }
@@ -626,8 +698,12 @@ function executeAttack(room, attackerId, validationResult) {
       for (const r of results) {
         if (r.unitId === unit.unitId && r.result === 'hit') {
           r.result = 'sunk';
-          // Atualiza também o registro de shots do atacante
-          attacker.shots[r.row][r.col].result = 'sunk';
+        }
+      }
+      // Acertos de ataques anteriores nesta unidade também viram 'sunk'
+      for (const shotRow of attacker.shots) {
+        for (const shot of shotRow) {
+          if (shot && shot.unitId === unit.unitId) shot.result = 'sunk';
         }
       }
     }
@@ -661,11 +737,24 @@ function executeAttack(room, attackerId, validationResult) {
 }
 
 // ============== SOCKET.IO ==============
+const isInt = Number.isInteger;
+
+function findRoomByPlayer(playerId) {
+  for (const room of rooms.values()) {
+    if (room.players[playerId]) return room;
+  }
+  return null;
+}
+
 io.on('connection', (socket) => {
   console.log(`Jogador conectado: ${socket.id}`);
 
   // Criar sala
   socket.on('createRoom', () => {
+    if (findRoomByPlayer(socket.id)) {
+      socket.emit('error', { message: 'Você já está em uma sala' });
+      return;
+    }
     const room = createRoom(socket.id);
     socket.join(room.code);
     socket.emit('roomCreated', { code: room.code, playerId: socket.id });
@@ -673,8 +762,13 @@ io.on('connection', (socket) => {
   });
 
   // Entrar em sala
-  socket.on('joinRoom', ({ code }) => {
-    const room = rooms.get(code?.toUpperCase());
+  socket.on('joinRoom', ({ code } = {}) => {
+    if (findRoomByPlayer(socket.id)) {
+      socket.emit('error', { message: 'Você já está em uma sala' });
+      return;
+    }
+    const roomCode = typeof code === 'string' ? code.toUpperCase() : '';
+    const room = rooms.get(roomCode);
     if (!room) {
       socket.emit('error', { message: 'Sala não encontrada' });
       return;
@@ -689,19 +783,11 @@ io.on('connection', (socket) => {
     }
 
     room.guestId = socket.id;
-    room.players[socket.id] = {
-      id: socket.id,
-      ready: false,
-      board: createEmptyBoard(),
-      shots: createEmptyBoard(),
-      units: [],
-      fightersMovedThisTurn: new Set(),
-      hasAttackedThisTurn: false
-    };
+    room.players[socket.id] = createPlayer(socket.id);
     room.phase = 'placement';
-    socket.join(code.toUpperCase());
+    socket.join(roomCode);
 
-    io.to(code.toUpperCase()).emit('playerJoined', {
+    io.to(roomCode).emit('playerJoined', {
       code: room.code,
       hostId: room.hostId,
       guestId: room.guestId,
@@ -709,36 +795,61 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Enviar frota posicionada (equivale a "pronto")
+  socket.on('placeFleet', ({ units } = {}) => {
+    const room = findRoomByPlayer(socket.id);
+    if (!room || room.phase !== 'placement') {
+      socket.emit('error', { message: 'Não está na fase de posicionamento' });
+      return;
+    }
+    const player = room.players[socket.id];
+    if (player.ready) {
+      socket.emit('error', { message: 'Frota já enviada' });
+      return;
+    }
+    const result = installFleet(player, units);
+    if (!result.ok) {
+      socket.emit('error', { message: `Frota inválida: ${result.message}` });
+      return;
+    }
+    socket.emit('fleetAccepted');
+
+    const both = room.guestId && Object.values(room.players).every(p => p.ready);
+    if (both) {
+      room.phase = 'combat';
+      room.currentTurn = room.hostId;
+      io.to(room.code).emit('gameStart', { currentTurn: room.currentTurn });
+    }
+  });
+
   // Movimentar caça
-  socket.on('moveFighter', ({ unitId, targetRow, targetCol }) => {
+  socket.on('moveFighter', ({ unitId, targetRow, targetCol } = {}) => {
     const room = findRoomByPlayer(socket.id);
     if (!room) {
       socket.emit('error', { message: 'Você não está em nenhuma sala' });
       return;
     }
+    if (typeof unitId !== 'string' || !isInt(targetRow) || !isInt(targetCol)) return;
 
     const result = moveFighter(room, socket.id, unitId, targetRow, targetCol);
 
     if (result.success) {
-      // Notifica o próprio jogador com o board atualizado
+      // O oponente não vê o movimento (fog of war)
       socket.emit('fighterMoved', {
         unitId: result.movedUnitId,
         board: result.board,
         units: result.units,
         message: result.message
       });
-
-      // O oponente não vê o movimento (fog of war), apenas se descobrir depois
-      // (opcional: poderia enviar um evento genérico "oponente moveu uma aeronave")
     } else {
       socket.emit('error', { message: result.message });
     }
   });
 
   // Solicitar posições válidas de movimento (para UI)
-  socket.on('getValidMoves', ({ unitId }) => {
+  socket.on('getValidMoves', ({ unitId } = {}) => {
     const room = findRoomByPlayer(socket.id);
-    if (!room) return;
+    if (!room || typeof unitId !== 'string') return;
 
     const positions = getValidMovePositions(room, socket.id, unitId);
     socket.emit('validMoves', { unitId, positions });
@@ -746,44 +857,43 @@ io.on('connection', (socket) => {
 
   // ========== ATAQUE ==========
   // attackType: 'shot' | 'bomb_2x2' | 'reveal'
-  socket.on('attack', ({ attackType, targetRow, targetCol }) => {
+  socket.on('attack', ({ attackType, targetRow, targetCol } = {}) => {
     const room = findRoomByPlayer(socket.id);
     if (!room) {
       socket.emit('error', { message: 'Você não está em nenhuma sala' });
       return;
     }
+    if (!isInt(targetRow) || !isInt(targetCol)) return;
 
-    // 1. Valida o ataque
     const validation = validateAttack(room, socket.id, attackType, targetRow, targetCol);
     if (!validation.valid) {
       socket.emit('error', { message: validation.reason });
       return;
     }
 
-    // 2. Executa o ataque
     const result = executeAttack(room, socket.id, validation);
-
     if (!result.success) {
       socket.emit('error', { message: result.message });
       return;
     }
 
-    // 3. Notifica o atacante com os resultados detalhados
+    // Atacante recebe tudo, inclusive o que o reconhecimento revelou
     socket.emit('attackResult', {
       attackType: result.attackType,
       results: result.results,
+      newlySunk: result.newlySunk,
       winner: result.winner
     });
 
-    // 4. Notifica o defensor (sem revelar posições que ele já conhece, mas informa o que foi atingido)
+    // Defensor: reconhecimento não causa dano, então não vaza nada
     const defenderId = room.hostId === socket.id ? room.guestId : room.hostId;
     io.to(defenderId).emit('underAttack', {
       attackType: result.attackType,
-      results: result.results, // o defensor vê o que foi acertado nele
+      results: result.attackType === 'reveal' ? [] : result.results,
+      newlySunk: result.attackType === 'reveal' ? [] : result.newlySunk,
       winner: result.winner
     });
 
-    // 5. Se o jogo acabou, avisa a sala inteira
     if (result.winner) {
       io.to(room.code).emit('gameOver', {
         winner: result.winner,
@@ -792,58 +902,27 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Quando o turno muda, resetar movimentos dos caças
   socket.on('endTurn', () => {
     const room = findRoomByPlayer(socket.id);
     if (!room || room.phase !== 'combat' || room.currentTurn !== socket.id) return;
 
-    // Passa o turno
     const opponentId = room.hostId === socket.id ? room.guestId : room.hostId;
     room.currentTurn = opponentId;
-
-    // Reseta movimentos dos caças do próximo jogador
     resetFighterMoves(room, opponentId);
 
-    io.to(room.code).emit('turnChanged', {
-      currentTurn: room.currentTurn
-    });
-  });
-
-  // === TEMPORÁRIO: sincroniza estado de teste para desenvolvimento da movimentação ===
-  socket.on('syncTestState', ({ board, units }) => {
-    const room = findRoomByPlayer(socket.id);
-    if (!room) return;
-
-    const player = room.players[socket.id];
-    if (!player) return;
-
-    player.board = board;
-    player.units = units;
-    player.fightersMovedThisTurn = new Set();
-    player.hasAttackedThisTurn = false;
-
-    // Força fase de combate e turno do jogador para permitir testes
-    room.phase = 'combat';
-    room.currentTurn = socket.id;
-
-    socket.emit('testStateSynced');
-    socket.emit('turnChanged', { currentTurn: socket.id });
-
-    console.log(`[TEST] Estado de teste sincronizado para ${socket.id}`);
+    io.to(room.code).emit('turnChanged', { currentTurn: room.currentTurn });
   });
 
   socket.on('disconnect', () => {
     console.log(`Jogador desconectado: ${socket.id}`);
-    // TODO: limpar salas órfãs
+    const room = findRoomByPlayer(socket.id);
+    if (!room) return;
+    // Sala não é recuperável sem o jogador: avisa o outro e remove
+    const otherId = room.hostId === socket.id ? room.guestId : room.hostId;
+    if (otherId) io.to(otherId).emit('opponentLeft');
+    rooms.delete(room.code);
   });
 });
-
-function findRoomByPlayer(playerId) {
-  for (const room of rooms.values()) {
-    if (room.players[playerId]) return room;
-  }
-  return null;
-}
 
 server.listen(PORT, () => {
   console.log(`Servidor rodando em http://localhost:${PORT}`);

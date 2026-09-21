@@ -15,6 +15,7 @@ import os
 import sys
 import socket
 import threading
+import queue
 from typing import Optional, List, Tuple, Dict
 
 import pygame
@@ -23,7 +24,13 @@ from pygame import Rect
 from game_logic import Game, PlayerState, Unit, BOARD_SIZE, UNIT_DEFS
 from network import GameServer, GameClient, DEFAULT_PORT
 from ai import BattleshipAI
-from rl_ai import RLBattleshipAI, train_self_play, MODEL_PATH
+try:
+    from rl_ai import RLBattleshipAI, train_self_play, MODEL_PATH
+    RL_AVAILABLE = True
+except ImportError:  # torch/numpy ausentes: IA RL indisponível
+    RLBattleshipAI = train_self_play = None
+    MODEL_PATH = os.path.join(os.path.dirname(__file__), "dqn_battleship.pt")
+    RL_AVAILABLE = False
 import sounds
 
 # ============== CONSTANTES VISUAIS ==============
@@ -59,6 +66,8 @@ COLORS = {
     "success": (76, 175, 80),
     "preview_ok": (76, 175, 80),
     "preview_bad": (244, 67, 54),
+    "reveal_yes": (0, 131, 143),
+    "reveal_no": (33, 66, 100),
 }
 
 FLEET_ORDER = [
@@ -118,6 +127,12 @@ class App:
         self.ai_delay = 0
         self.server: Optional[GameServer] = None
         self.client: Optional[GameClient] = None
+        # Rede: mensagens do cliente vão para a fila e são processadas na thread principal
+        self.inbox: "queue.Queue[dict]" = queue.Queue()
+        self.srv_game: Optional[Game] = None      # estado autoritativo (só no host)
+        self.srv_lock = threading.Lock()
+        self.placement_sent = False
+        self.menu_notice = ""
         self.logs: List[str] = []
         self.selected_fighter: Optional[str] = None
         self.valid_moves: List[Tuple[int, int]] = []
@@ -181,6 +196,7 @@ class App:
 
     # ---------- menu actions ----------
     def start_vs_ai(self):
+        self.menu_notice = ""
         self.vs_ai = True
         self.is_host = True
         self.my_id = "player"
@@ -190,12 +206,20 @@ class App:
         self.game.players["player"] = PlayerState(player_id="player")
         self.game.players["ai"] = PlayerState(player_id="ai")
         self.game.phase = "placement"
+        self.ai_thinking = False
+        self.selected_fighter = None
+        self.valid_moves = []
+        self.floating.clear()
+        self.logs.clear()
+        self.attack_mode = "shot"
 
-        if self.difficulty == "hard":
+        if self.difficulty == "hard" and RL_AVAILABLE:
             self.ai = RLBattleshipAI(player_id="ai")
             self.log("IA: Double DQN + PER (Difícil)")
         else:
-            self.ai = BattleshipAI(player_id="ai")
+            if self.difficulty == "hard":
+                self.log("torch ausente: Difícil usa a IA heurística")
+            self.ai = BattleshipAI(player_id="ai", difficulty=self.difficulty)
             self.log(f"IA: Heurística ({self.difficulty})")
 
         self.place_queue = list(FLEET_ORDER)
@@ -204,15 +228,22 @@ class App:
         self.log("Posicione sua frota. [R] gira. Clique no tabuleiro.")
 
     def start_host(self):
+        self.menu_notice = ""
         self.vs_ai = False
         self.is_host = True
+        self.srv_game = Game()
         self.server = GameServer(port=DEFAULT_PORT)
         self.server.on_connect = self._on_player_connect
         self.server.on_message = self._on_server_message
-        self.server.on_disconnect = lambda pid: self.log(f"Desconectado: {pid}")
-        self.server.start()
-        self.client = GameClient()
-        self.client.on_message = self._on_client_message
+        self.server.on_disconnect = self._on_player_disconnect
+        try:
+            self.server.start()
+        except OSError as e:
+            self.server = None
+            self.srv_game = None
+            self.log(f"Não foi possível criar a sala: {e}")
+            return
+        self._new_client()
         self.client.connect("127.0.0.1", DEFAULT_PORT)
         self.state = "lobby"
         self.log(f"Sala na porta {DEFAULT_PORT}. IP: {self.local_ip()}")
@@ -220,16 +251,26 @@ class App:
     def start_join(self):
         self.vs_ai = False
         self.is_host = False
-        self.client = GameClient()
-        self.client.on_message = self._on_client_message
+        self._new_client()
         if self.client.connect(self.ip_input, DEFAULT_PORT):
             self.state = "lobby"
             self.log(f"Conectado a {self.ip_input}")
         else:
             self.log("Falha ao conectar.")
 
+    def _new_client(self):
+        self.game = Game()
+        self.my_id = None
+        self.placement_sent = False
+        self.client = GameClient()
+        self.client.on_message = self.inbox.put
+        self.client.on_disconnect = lambda: self.inbox.put({"type": "_disconnected"})
+
     def start_training(self):
         if self.training:
+            return
+        if not RL_AVAILABLE:
+            self.log("Instale torch e numpy para treinar (pip install torch numpy)")
             return
         self.training = True
         self.train_status = "Treinando RL..."
@@ -253,9 +294,15 @@ class App:
         if self.server:
             self.server.stop()
             self.server = None
+        self.srv_game = None
         self.vs_ai = False
         self.ai = None
         self.ai_thinking = False
+        self.selected_fighter = None
+        self.valid_moves = []
+        self.placement_sent = False
+        while not self.inbox.empty():
+            self.inbox.get_nowait()
         self.state = "menu"
         self.logs.clear()
         self.floating.clear()
@@ -310,23 +357,11 @@ class App:
             self.log(result.get("message", "Erro ao posicionar"))
 
     def auto_place(self):
-        """Posiciona o restante da frota automaticamente."""
-        self.game.phase = "placement"
-        ai_helper = BattleshipAI(self.my_id)
-        # Limpa e reposiciona tudo
+        """Reposiciona a frota inteira de forma aleatória."""
         self.game.clear_units(self.my_id)
-        # Temporarily use AI placement on player board
-        saved = self.game.phase
-        self.game.phase = "waiting"
-        ai_helper.player_id = self.my_id
-        # place_units uses self.player_id
-        from ai import BattleshipAI as BA
-        helper = BA(self.my_id)
-        # Inject into game players
-        helper.place_units(self.game)
-        self.place_queue = []
-        self.game.phase = "placement"
-        self.log("Frota auto-posicionada.")
+        BattleshipAI(self.my_id).place_units(self.game)
+        self.place_queue = self.game.remaining_to_place(self.my_id)
+        self.log("Frota auto-posicionada." if not self.place_queue else "Não coube tudo, tente de novo.")
         sounds.play("place")
 
     def finish_placement(self):
@@ -345,10 +380,12 @@ class App:
             self.log("Combate iniciado! Você começa.")
             sounds.play("ready")
         else:
-            self.log("Aguardando oponente (rede)...")
-            # rede: marcar ready
-            if self.client:
-                self.client.send({"type": "ready"})
+            if self.client and not self.placement_sent:
+                me = self.game.players[self.my_id]
+                self.client.send({"type": "place", "units": [
+                    {"type": u.type, "positions": u.positions} for u in me.units]})
+                self.placement_sent = True
+                self.log("Aguardando oponente (rede)...")
 
     # ---------- combate vs IA ----------
     def _local_attack(self, row: int, col: int):
@@ -366,13 +403,8 @@ class App:
         me = self.game.players.get(self.my_id)
         if not me:
             return
-        end = self.game.end_turn(self.my_id)
-        if not end.get("success"):
-            self.game.current_turn = "ai"
-        ai_ps = self.game.players.get("ai")
-        if ai_ps:
-            ai_ps.fighters_moved.clear()
-            ai_ps.has_attacked = False
+        if not self.game.end_turn(self.my_id).get("success"):
+            return
         self.selected_fighter = None
         self.valid_moves = []
         self.log("Turno da IA...")
@@ -399,11 +431,6 @@ class App:
             elif ev["type"] == "attack":
                 self._show_attack_feedback(ev, is_mine=False)
             elif ev["type"] == "end_turn":
-                self.game.current_turn = ev.get("current_turn", "player")
-                me = self.game.players.get(self.my_id)
-                if me:
-                    me.fighters_moved.clear()
-                    me.has_attacked = False
                 self.log("Seu turno!")
                 sounds.play("your_turn")
 
@@ -427,6 +454,7 @@ class App:
         elif "miss" in kinds:
             sounds.play("miss")
 
+        who = "IA" if self.vs_ai else "Oponente"
         for r in result.get("results", []):
             row, col, res = r["row"], r["col"], r["result"]
             if is_mine:
@@ -452,94 +480,168 @@ class App:
                         "row": row, "col": col, "timer": 55,
                         "board": "own", "color": COLORS["hit"]
                     })
-                    self.log(f"IA {'acertou' if res == 'hit' else 'AFUNDOU'} seu {r.get('type', '?')}!")
+                    self.log(f"{who} {'acertou' if res == 'hit' else 'AFUNDOU'} seu {r.get('type', '?')}!")
                 elif res == "miss":
-                    self.log(f"IA errou ({row},{col})")
+                    self.log(f"{who} errou ({row},{col})")
         for s in result.get("newly_sunk", []):
             name = s.get("name", s.get("type", "?"))
-            self.log(f"{'Você afundou' if is_mine else 'IA afundou seu'} {name}!")
+            self.log(f"{'Você afundou' if is_mine else who + ' afundou seu'} {name}!")
 
-    # ---------- rede (simplificado) ----------
+    # ---------- rede: lado servidor (host) ----------
+    # Roda nas threads de rede; só toca em self.srv_game (protegido por srv_lock)
     def _on_player_connect(self, player_id: str):
-        ids = self.server.get_player_ids()
-        if len(ids) == 1:
-            self.game.host_id = player_id
-            self.game.players[player_id] = PlayerState(player_id=player_id)
-            self.server.send_to(player_id, {"type": "welcome", "player_id": player_id, "role": "host"})
-        elif len(ids) == 2:
-            self.game.guest_id = player_id
-            self.game.players[player_id] = PlayerState(player_id=player_id)
-            self.server.send_to(player_id, {"type": "welcome", "player_id": player_id, "role": "guest"})
-            self.server.broadcast({"type": "both_connected", "host_id": self.game.host_id, "guest_id": self.game.guest_id})
+        with self.srv_lock:
+            g = self.srv_game
+            if not g:
+                return
+            g.players[player_id] = PlayerState(player_id=player_id)
+            if g.host_id is None:
+                g.host_id = player_id
+                role = "host"
+            else:
+                g.guest_id = player_id
+                role = "guest"
+            both = g.guest_id is not None
+            host_id, guest_id = g.host_id, g.guest_id
+        self.server.send_to(player_id, {"type": "welcome", "player_id": player_id, "role": role})
+        if both:
+            with self.srv_lock:
+                g.phase = "placement"
+            self.server.broadcast({"type": "both_connected", "host_id": host_id, "guest_id": guest_id})
+
+    def _on_player_disconnect(self, player_id: str):
+        self.server.broadcast({"type": "opponent_left"}, exclude=player_id)
+
+    def _srv_error(self, player_id: str, text: str):
+        self.server.send_to(player_id, {"type": "error", "message": text})
 
     def _on_server_message(self, player_id: str, msg: dict):
         t = msg.get("type")
-        if t == "move_fighter":
-            result = self.game.move_fighter(player_id, msg["unit_id"], msg["row"], msg["col"])
-            self.server.send_to(player_id, {"type": "move_result", **result})
-        elif t == "get_valid_moves":
-            moves = self.game.get_valid_moves(player_id, msg["unit_id"])
-            self.server.send_to(player_id, {"type": "valid_moves", "unit_id": msg["unit_id"], "moves": moves})
-        elif t == "attack":
-            val = self.game.validate_attack(player_id, msg["attack_type"], msg["row"], msg["col"])
-            if not val.get("valid"):
-                self.server.send_to(player_id, {"type": "error", "message": val.get("reason")})
+        with self.srv_lock:
+            g = self.srv_game
+            if not g or player_id not in g.players:
                 return
-            result = self.game.execute_attack(player_id, val)
-            self.server.send_to(player_id, {"type": "attack_result", **result})
-            other = self.game.guest_id if player_id == self.game.host_id else self.game.host_id
+            if t == "place":
+                self._srv_place(g, player_id, msg)
+            elif t == "move_fighter":
+                result = g.move_fighter(player_id, msg.get("unit_id"), int(msg.get("row", -1)), int(msg.get("col", -1)))
+                self.server.send_to(player_id, {"type": "move_result", **result})
+            elif t == "attack":
+                self._srv_attack(g, player_id, msg)
+            elif t == "end_turn":
+                result = g.end_turn(player_id)
+                if result.get("success"):
+                    self.server.broadcast({"type": "turn_changed", "current_turn": result["current_turn"]})
+                else:
+                    self._srv_error(player_id, result.get("message", "Erro"))
+
+    def _srv_place(self, g: Game, player_id: str, msg: dict):
+        if g.phase != "placement":
+            return self._srv_error(player_id, "Não está na fase de posicionamento")
+        g.clear_units(player_id)
+        for u in msg.get("units", []):
+            r = g.place_unit(player_id, u.get("type"), [tuple(p) for p in u.get("positions", [])])
+            if not r.get("success"):
+                g.clear_units(player_id)
+                return self._srv_error(player_id, f"Frota inválida: {r.get('message')}")
+        if len(g.players[player_id].units) != len(FLEET_ORDER) or not g.fleet_complete(player_id):
+            g.clear_units(player_id)
+            return self._srv_error(player_id, "Frota incompleta")
+        g.players[player_id].ready = True
+        self.server.send_to(player_id, {"type": "placed"})
+        if g.guest_id and all(p.ready for p in g.players.values()) and len(g.players) == 2:
+            g.phase = "combat"
+            g.current_turn = g.host_id
+            self.server.broadcast({"type": "start", "current_turn": g.current_turn})
+
+    def _srv_attack(self, g: Game, player_id: str, msg: dict):
+        val = g.validate_attack(player_id, msg.get("attack_type"), int(msg.get("row", -1)), int(msg.get("col", -1)))
+        if not val.get("valid"):
+            return self._srv_error(player_id, val.get("reason", "Ataque inválido"))
+        result = g.execute_attack(player_id, val)
+        self.server.send_to(player_id, {"type": "attack_result", **result})
+        other = g.guest_id if player_id == g.host_id else g.host_id
+        if result["attack_type"] == "reveal":
+            self.server.send_to(other, {"type": "under_attack", "attack_type": "reveal", "results": [],
+                                        "newly_sunk": [], "winner": None})
+        else:
             self.server.send_to(other, {"type": "under_attack", **result})
-            if result.get("winner"):
-                self.server.broadcast({"type": "game_over", "winner": result["winner"]})
-        elif t == "end_turn":
-            result = self.game.end_turn(player_id)
-            if result.get("success"):
-                self.server.broadcast({"type": "turn_changed", "current_turn": result["current_turn"]})
+        if result.get("winner"):
+            self.server.broadcast({"type": "game_over", "winner": result["winner"]})
+
+    # ---------- rede: lado cliente (thread principal, via inbox) ----------
+    def _drain_inbox(self):
+        while True:
+            try:
+                msg = self.inbox.get_nowait()
+            except queue.Empty:
+                return
+            self._on_client_message(msg)
 
     def _on_client_message(self, msg: dict):
         t = msg.get("type")
+        me = self.game.players.get(self.my_id) if self.my_id else None
         if t == "welcome":
             self.my_id = msg["player_id"]
+            self.game.players[self.my_id] = PlayerState(player_id=self.my_id)
             self.log(f"Você é {msg['role']}")
         elif t == "both_connected":
             self.game.host_id = msg["host_id"]
             self.game.guest_id = msg["guest_id"]
-            self.game.players.setdefault(self.my_id, PlayerState(player_id=self.my_id))
             self.game.phase = "placement"
             self.place_queue = list(FLEET_ORDER)
             self.state = "placement"
             self.log("Posicione sua frota!")
+        elif t == "start":
+            self.game.phase = "combat"
+            self.game.current_turn = msg["current_turn"]
+            self.state = "game"
+            self.log("Combate iniciado! " + ("Você começa." if self.game.current_turn == self.my_id else "Oponente começa."))
+            sounds.play("ready")
         elif t == "move_result":
-            if msg.get("success"):
+            if msg.get("success") and me:
+                unit_id = msg["unit_id"]
+                self.game.move_fighter(self.my_id, unit_id, *msg["to"])
                 self.log(msg.get("message", "Movido"))
                 self.selected_fighter = None
                 self.valid_moves = []
             else:
                 self.log(msg.get("message", "Erro"))
-        elif t == "valid_moves":
-            if msg.get("unit_id") == self.selected_fighter:
-                self.valid_moves = [tuple(m) for m in msg["moves"]]
         elif t == "attack_result":
+            self.game.apply_attack_result(self.my_id, msg)
             self._show_attack_feedback(msg, is_mine=True)
-            if msg.get("winner"):
-                self.game.winner = msg["winner"]
-                self.game.phase = "finished"
-                self.state = "gameover"
         elif t == "under_attack":
+            self.game.apply_incoming_result(self.my_id, msg)
             self._show_attack_feedback(msg, is_mine=False)
-            if msg.get("winner"):
-                self.game.winner = msg["winner"]
-                self.game.phase = "finished"
-                self.state = "gameover"
         elif t == "turn_changed":
             self.game.current_turn = msg["current_turn"]
-            self.log("Seu turno!" if self.game.current_turn == self.my_id else "Turno do oponente")
+            mine = self.game.current_turn == self.my_id
+            if mine and me:
+                me.fighters_moved.clear()
+                me.has_attacked = False
+            self.selected_fighter = None
+            self.valid_moves = []
+            self.log("Seu turno!" if mine else "Turno do oponente")
+            if mine:
+                sounds.play("your_turn")
         elif t == "game_over":
             self.game.winner = msg["winner"]
             self.game.phase = "finished"
             self.state = "gameover"
+            sounds.play("victory" if msg["winner"] == self.my_id else "defeat")
+        elif t == "opponent_left":
+            if self.state != "gameover":
+                self.back_to_menu()
+                self.menu_notice = "O oponente desconectou."
+        elif t == "_disconnected":
+            if self.state not in ("menu", "gameover"):
+                self.back_to_menu()
+                self.menu_notice = "Conexão perdida."
         elif t == "error":
             self.log(msg.get("message", "Erro"))
+            if msg.get("message") == "Sala cheia":
+                self.back_to_menu()
+                self.menu_notice = "Sala cheia."
 
     # ---------- input ----------
     def handle_events(self):
@@ -549,7 +651,8 @@ class App:
                 return
 
             # Tecla M: liga/desliga som
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_m:
+            typing = self.state == "menu" and self.input_active
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_m and not typing:
                 new_state = not sounds.is_enabled()
                 sounds.set_enabled(new_state)
                 self.log("Som ligado (M)" if new_state else "Som desligado (M)")
@@ -578,7 +681,13 @@ class App:
                     elif event.unicode.isprintable() and len(self.ip_input) < 20:
                         self.ip_input += event.unicode
 
+            elif self.state == "lobby":
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    self.back_to_menu()
+
             elif self.state == "placement":
+                if self.placement_sent:
+                    continue
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
                     self.place_horizontal = not self.place_horizontal
                 if self.btn_rotate.handle(event):
@@ -589,7 +698,7 @@ class App:
                     self.game.clear_units(self.my_id)
                     self.place_queue = list(FLEET_ORDER)
                     self.log("Frota limpa.")
-                if self.btn_ready.handle(event):
+                if self.btn_ready.handle(event) and self.btn_ready.active:
                     self.finish_placement()
                 if event.type == pygame.MOUSEMOTION:
                     cell = self._pos_to_cell(event.pos, self.own_origin)
@@ -606,6 +715,8 @@ class App:
             elif self.state == "game":
                 if self.vs_ai and self.ai_thinking:
                     continue
+                if event.type == pygame.MOUSEMOTION:
+                    self.hover_cell = self._pos_to_cell(event.pos, self.enemy_origin)
                 for mode, btn in self.mode_buttons.items():
                     if btn.handle(event):
                         self.attack_mode = mode
@@ -617,8 +728,6 @@ class App:
                         self.client.send({"type": "end_turn"})
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     self._handle_click(event.pos)
-                if event.type == pygame.MOUSEMOTION:
-                    self.hover_cell = self._pos_to_cell(event.pos, self.enemy_origin)
 
             elif self.state == "gameover":
                 if self.btn_restart.handle(event):
@@ -627,6 +736,8 @@ class App:
                     self.back_to_menu()
 
     def _handle_click(self, pos):
+        if self.game.current_turn != self.my_id:
+            return
         cell = self._pos_to_cell(pos, self.own_origin)
         me = self.game.players.get(self.my_id)
         if cell and me:
@@ -634,10 +745,7 @@ class App:
             content = me.board[row][col]
             if content and content.get("type") == "caca" and not content.get("sunk"):
                 self.selected_fighter = content["unit_id"]
-                if self.vs_ai:
-                    self.valid_moves = self.game.get_valid_moves(self.my_id, self.selected_fighter)
-                elif self.client:
-                    self.client.send({"type": "get_valid_moves", "unit_id": self.selected_fighter})
+                self.valid_moves = self.game.get_valid_moves(self.my_id, self.selected_fighter)
                 return
             if self.selected_fighter and (row, col) in self.valid_moves:
                 if self.vs_ai:
@@ -652,12 +760,12 @@ class App:
         cell = self._pos_to_cell(pos, self.enemy_origin)
         if cell:
             row, col = cell
-            if me and me.shots[row][col] is not None:
-                self.log("Já atacou esta célula")
-                return
             if self.vs_ai:
                 self._local_attack(row, col)
             elif self.client:
+                if self.attack_mode == "shot" and me and me.shots[row][col] is not None:
+                    self.log("Já atacou esta célula")
+                    return
                 self.client.send({"type": "attack", "attack_type": self.attack_mode, "row": row, "col": col})
 
     def _pos_to_cell(self, pos, origin) -> Optional[Tuple[int, int]]:
@@ -703,6 +811,9 @@ class App:
                     (WIN_W // 2 - 80, 490))
         if self.train_status:
             screen.blit(font_sm.render(self.train_status, True, COLORS["success"]), (WIN_W // 2 - 80, 512))
+        if self.menu_notice:
+            n = font_sm.render(self.menu_notice, True, COLORS["danger"])
+            screen.blit(n, n.get_rect(center=(WIN_W // 2, 575)))
         if self.input_active or self.ip_input != "127.0.0.1":
             screen.blit(font.render(f"IP: {self.ip_input}{'|' if self.input_active else ''}", True, COLORS["accent"]),
                         (WIN_W // 2 - 80, 540))
@@ -713,6 +824,8 @@ class App:
         if self.is_host:
             info = font.render(f"IP: {self.local_ip()}  Porta: {DEFAULT_PORT}", True, COLORS["muted"])
             screen.blit(info, info.get_rect(center=(WIN_W // 2, WIN_H // 2 + 20)))
+        esc = font_sm.render("ESC para cancelar", True, COLORS["muted"])
+        screen.blit(esc, esc.get_rect(center=(WIN_W // 2, WIN_H // 2 + 60)))
 
     def _draw_placement(self):
         me = self.game.players.get(self.my_id)
@@ -734,7 +847,8 @@ class App:
         self.btn_rotate.draw(screen)
         self.btn_auto_place.draw(screen)
         self.btn_clear.draw(screen)
-        self.btn_ready.active = len(self.place_queue) == 0
+        self.btn_ready.active = len(self.place_queue) == 0 and not self.placement_sent
+        self.btn_ready.text = "Aguardando oponente..." if self.placement_sent else "Pronto!"
         self.btn_ready.draw(screen)
         # Lista restante
         screen.blit(font_sm.render("Restante:", True, COLORS["muted"]), (WIN_W - PANEL_W + 16, 400))
@@ -809,6 +923,8 @@ class App:
                         color = COLORS["aircraft"]
                     else:
                         color = COLORS["ship"]
+                elif not is_own and me and not shot and (r, c) in me.reveals:
+                    color = COLORS["reveal_yes"] if me.reveals[(r, c)].get("has_unit") else COLORS["reveal_no"]
                 elif not is_own and shot:
                     color = {
                         "miss": COLORS["miss"], "hit": COLORS["hit"],
@@ -836,6 +952,13 @@ class App:
                     if icon:
                         t = font_sm.render(icon, True, COLORS["text"])
                         screen.blit(t, t.get_rect(center=rect.center))
+                elif not is_own and me and not shot and (r, c) in me.reveals:
+                    info = me.reveals[(r, c)]
+                    sym = "~"
+                    if info.get("has_unit"):
+                        sym = {"caca": "A", "bombardeiro": "B", "recon": "R"}.get(info.get("type"), "S")
+                    t = font_sm.render(sym, True, COLORS["text"])
+                    screen.blit(t, t.get_rect(center=rect.center))
                 elif not is_own and shot:
                     sym = {"miss": "·", "hit": "X", "sunk": "#", "revealed": "?"}.get(shot["result"], "")
                     t = font_sm.render(sym, True, COLORS["text"])
@@ -866,6 +989,7 @@ class App:
     def run(self):
         while True:
             self.handle_events()
+            self._drain_inbox()
             if self.vs_ai and self.state == "game":
                 self._process_ai_turn()
             self.draw()

@@ -476,3 +476,7 @@ header h1 {
     font-size: 0.65rem;
   }
 }
+
+/* Posicionamento da frota */
+.cell.place-ok { background: rgba(76, 175, 80, 0.6); }
+.cell.place-bad { background: rgba(244, 67, 54, 0.6); }
