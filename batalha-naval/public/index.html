@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Batalha Naval - Navios & Aeronaves</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1>⚔️ Batalha Naval</h1>
+      <p class="subtitle">Navios + Aeronaves • Multiplayer</p>
+    </header>
+
+    <!-- Tela de Lobby -->
+    <section id="lobby" class="screen active">
+      <div class="card">
+        <h2>Entrar no Jogo</h2>
+        <button id="btn-create" class="btn primary">Criar Sala</button>
+        <div class="divider">ou</div>
+        <div class="join-form">
+          <input type="text" id="input-code" placeholder="Código da sala" maxlength="6">
+          <button id="btn-join" class="btn">Entrar</button>
+        </div>
+        <p id="lobby-status" class="status"></p>
+      </div>
+    </section>
+
+    <!-- Tela de Jogo -->
+    <section id="game" class="screen">
+      <div class="game-header">
+        <div>
+          <span class="label">Sala:</span>
+          <strong id="room-code">----</strong>
+        </div>
+        <div>
+          <span class="label">Fase:</span>
+          <strong id="phase-label">Aguardando</strong>
+        </div>
+        <div>
+          <span class="label">Turno:</span>
+          <strong id="turn-label">-</strong>
+        </div>
+      </div>
+
+      <!-- Seletor de modo de ataque -->
+      <div id="attack-mode-bar" class="attack-mode-bar" style="display:none;">
+        <span class="mode-label">Modo de ataque:</span>
+        <button class="mode-btn active" data-mode="shot">🎯 Tiro Normal</button>
+        <button class="mode-btn" data-mode="bomb_2x2">💣 Bombardeio 2×2</button>
+        <button class="mode-btn" data-mode="reveal">👁 Reconhecimento</button>
+      </div>
+
+      <div class="boards-container">
+        <!-- Tabuleiro próprio -->
+        <div class="board-wrapper">
+          <h3>Seu Tabuleiro</h3>
+          <div id="own-board" class="board"></div>
+          <p class="hint" id="move-hint">Clique em um Caça (✈) para movê-lo ou selecione um modo de ataque e clique no tabuleiro inimigo.</p>
+        </div>
+
+        <!-- Tabuleiro inimigo -->
+        <div class="board-wrapper">
+          <h3>Tabuleiro Inimigo</h3>
+          <div id="enemy-board" class="board"></div>
+          <p class="hint" id="attack-hint">Selecione o modo de ataque acima e clique em uma célula para atacar.</p>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btn-end-turn" class="btn primary" disabled>Encerrar Turno</button>
+        <button id="btn-cancel-move" class="btn secondary" style="display:none;">Cancelar Movimento</button>
+      </div>
+
+      <!-- Feedback de afundamento -->
+      <div id="sunk-banner" class="sunk-banner" style="display:none;"></div>
+
+      <div id="log" class="log"></div>
+    </section>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
