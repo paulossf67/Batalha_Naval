@@ -6,7 +6,7 @@ from __future__ import annotations
 import socket
 import threading
 import json
-import select
+import traceback
 from typing import Callable, Optional, Dict, Any
 
 
@@ -14,10 +14,15 @@ DEFAULT_PORT = 5555
 HEADER = 8  # tamanho fixo do cabeçalho com o length da mensagem
 
 
+_send_lock = threading.Lock()
+MAX_MSG = 1_000_000
+
+
 def send_msg(sock: socket.socket, data: dict) -> None:
-    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(data, ensure_ascii=False, default=list).encode("utf-8")
     header = f"{len(payload):<{HEADER}}".encode("utf-8")
-    sock.sendall(header + payload)
+    with _send_lock:  # evita intercalar mensagens de threads diferentes
+        sock.sendall(header + payload)
 
 
 def recv_msg(sock: socket.socket) -> Optional[dict]:
@@ -26,6 +31,8 @@ def recv_msg(sock: socket.socket) -> Optional[dict]:
         if not header:
             return None
         length = int(header.decode("utf-8").strip())
+        if not 0 < length <= MAX_MSG:
+            return None
         payload = _recv_exact(sock, length)
         if not payload:
             return None
@@ -54,6 +61,7 @@ class GameServer:
         self.clients: Dict[str, socket.socket] = {}  # player_id -> socket
         self.lock = threading.Lock()
         self.running = False
+        self._counter = 0
         self.on_message: Optional[Callable[[str, dict], None]] = None
         self.on_connect: Optional[Callable[[str], None]] = None
         self.on_disconnect: Optional[Callable[[str], None]] = None
@@ -63,7 +71,7 @@ class GameServer:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((self.host, self.port))
         self.sock.listen(2)
-        self.sock.setblocking(False)
+        self.sock.settimeout(0.5)
         self.running = True
         threading.Thread(target=self._accept_loop, daemon=True).start()
         print(f"[SERVER] Escutando em {self.host}:{self.port}")
@@ -86,36 +94,46 @@ class GameServer:
     def _accept_loop(self) -> None:
         while self.running:
             try:
-                readable, _, _ = select.select([self.sock], [], [], 0.5)
-                if self.sock in readable:
-                    client_sock, addr = self.sock.accept()
-                    client_sock.setblocking(False)
-                    player_id = f"p{len(self.clients)+1}_{addr[1]}"
-                    with self.lock:
-                        if len(self.clients) >= 2:
-                            send_msg(client_sock, {"type": "error", "message": "Sala cheia"})
-                            client_sock.close()
-                            continue
-                        self.clients[player_id] = client_sock
-                    print(f"[SERVER] Conectado: {player_id} de {addr}")
-                    if self.on_connect:
-                        self.on_connect(player_id)
-                    threading.Thread(target=self._client_loop, args=(player_id, client_sock), daemon=True).start()
-            except (OSError, ValueError):
+                client_sock, addr = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
                 break
+            client_sock.settimeout(None)  # bloqueante: recv_msg lê mensagens completas
+            with self.lock:
+                if len(self.clients) >= 2:
+                    full = True
+                else:
+                    full = False
+                    self._counter += 1
+                    player_id = f"p{self._counter}_{addr[1]}"
+                    self.clients[player_id] = client_sock
+            if full:
+                try:
+                    send_msg(client_sock, {"type": "error", "message": "Sala cheia"})
+                except OSError:
+                    pass
+                client_sock.close()
+                continue
+            print(f"[SERVER] Conectado: {player_id} de {addr}")
+            threading.Thread(target=self._client_loop, args=(player_id, client_sock), daemon=True).start()
+            self._safe(self.on_connect, player_id)
+
+    @staticmethod
+    def _safe(fn, *args) -> None:
+        """Executa callback sem deixar exceções matarem a thread de rede."""
+        if fn:
+            try:
+                fn(*args)
+            except Exception:
+                traceback.print_exc()
 
     def _client_loop(self, player_id: str, sock: socket.socket) -> None:
         while self.running:
-            try:
-                readable, _, _ = select.select([sock], [], [], 0.5)
-                if sock in readable:
-                    msg = recv_msg(sock)
-                    if msg is None:
-                        break
-                    if self.on_message:
-                        self.on_message(player_id, msg)
-            except (OSError, ValueError):
+            msg = recv_msg(sock)
+            if msg is None:
                 break
+            self._safe(self.on_message, player_id, msg)
         self._remove_client(player_id)
 
     def _remove_client(self, player_id: str) -> None:
@@ -127,8 +145,7 @@ class GameServer:
             except OSError:
                 pass
             print(f"[SERVER] Desconectado: {player_id}")
-            if self.on_disconnect:
-                self.on_disconnect(player_id)
+            self._safe(self.on_disconnect, player_id)
 
     def send_to(self, player_id: str, data: dict) -> None:
         with self.lock:
@@ -158,12 +175,15 @@ class GameClient:
         self.sock: Optional[socket.socket] = None
         self.connected = False
         self.on_message: Optional[Callable[[dict], None]] = None
+        self.on_disconnect: Optional[Callable[[], None]] = None
         self._thread: Optional[threading.Thread] = None
 
     def connect(self, host: str, port: int = DEFAULT_PORT) -> bool:
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.settimeout(5)
             self.sock.connect((host, port))
+            self.sock.settimeout(None)
             self.connected = True
             self._thread = threading.Thread(target=self._recv_loop, daemon=True)
             self._thread.start()
@@ -192,15 +212,16 @@ class GameClient:
 
     def _recv_loop(self) -> None:
         while self.connected and self.sock:
-            try:
-                readable, _, _ = select.select([self.sock], [], [], 0.5)
-                if self.sock in readable:
-                    msg = recv_msg(self.sock)
-                    if msg is None:
-                        break
-                    if self.on_message:
-                        self.on_message(msg)
-            except (OSError, ValueError):
+            msg = recv_msg(self.sock)
+            if msg is None:
                 break
+            if self.on_message:
+                try:
+                    self.on_message(msg)
+                except Exception:
+                    traceback.print_exc()
+        was_connected = self.connected
         self.connected = False
         print("[CLIENT] Desconectado do servidor")
+        if was_connected and self.on_disconnect:
+            self.on_disconnect()

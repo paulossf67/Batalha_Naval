@@ -6,7 +6,7 @@ Independente de UI e de rede.
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Set
-import copy
+import random
 
 BOARD_SIZE = 12
 
@@ -45,6 +45,8 @@ class PlayerState:
     player_id: str
     board: List[List[Optional[dict]]] = field(default_factory=lambda: [[None]*BOARD_SIZE for _ in range(BOARD_SIZE)])
     shots: List[List[Optional[dict]]] = field(default_factory=lambda: [[None]*BOARD_SIZE for _ in range(BOARD_SIZE)])
+    # Informação obtida por reconhecimento (não consome a célula para tiros)
+    reveals: Dict[Tuple[int, int], dict] = field(default_factory=dict)
     units: List[Unit] = field(default_factory=list)
     fighters_moved: Set[str] = field(default_factory=set)
     has_attacked: bool = False
@@ -207,8 +209,9 @@ class Game:
         if not self.is_valid(row, col):
             return {"valid": False, "reason": "Posição fora do tabuleiro"}
 
-        candidates = [(row, col)] + self.get_adjacent(row, col)
-        cells = candidates[:3]
+        adjacent = self.get_adjacent(row, col)
+        random.shuffle(adjacent)
+        cells = [(row, col)] + adjacent[:2]
         return {"valid": True, "attack_type": "reveal", "cells": cells}
 
     # ---------- Execução de ataque + afundamento ----------
@@ -229,7 +232,7 @@ class Game:
                 if content:
                     revealed["type"] = content["type"]
                     revealed["unit_id"] = content["unit_id"]
-                attacker.shots[row][col] = {"result": "revealed", **revealed}
+                attacker.reveals[(row, col)] = revealed
                 results.append({"row": row, "col": col, "result": "revealed", **revealed})
                 continue
 
@@ -265,7 +268,11 @@ class Game:
                 for res in results:
                     if res.get("unit_id") == unit.unit_id and res["result"] == "hit":
                         res["result"] = "sunk"
-                        attacker.shots[res["row"]][res["col"]]["result"] = "sunk"
+                # Todos os acertos anteriores nesta unidade também viram 'sunk'
+                for row in attacker.shots:
+                    for shot in row:
+                        if shot and shot.get("unit_id") == unit.unit_id:
+                            shot["result"] = "sunk"
 
         attacker.has_attacked = True
 
@@ -282,6 +289,44 @@ class Game:
             "newly_sunk": newly_sunk,
             "winner": self.winner
         }
+
+    # ---------- Aplicação de resultados no lado cliente (rede) ----------
+    def apply_attack_result(self, player_id: str, result: dict) -> None:
+        """Atualiza shots/reveals do atacante a partir de um resultado recebido."""
+        player = self.players.get(player_id)
+        if not player:
+            return
+        for r in result.get("results", []):
+            row, col, res = r["row"], r["col"], r["result"]
+            if res == "revealed":
+                player.reveals[(row, col)] = {k: v for k, v in r.items()
+                                              if k in ("has_unit", "type", "unit_id")}
+            else:
+                player.shots[row][col] = {k: v for k, v in r.items()
+                                          if k in ("result", "unit_id", "type")}
+        for s in result.get("newly_sunk", []):
+            for row in player.shots:
+                for shot in row:
+                    if shot and shot.get("unit_id") == s["unit_id"]:
+                        shot["result"] = "sunk"
+
+    def apply_incoming_result(self, player_id: str, result: dict) -> None:
+        """Atualiza a própria frota a partir de um ataque sofrido (rede)."""
+        player = self.players.get(player_id)
+        if not player:
+            return
+        for r in result.get("results", []):
+            if r["result"] in ("hit", "sunk") and r.get("unit_id"):
+                unit = self.find_unit(player, r["unit_id"])
+                if unit:
+                    unit.hits = min(unit.size, unit.hits + 1)
+        for s in result.get("newly_sunk", []):
+            unit = self.find_unit(player, s["unit_id"])
+            if unit:
+                unit.hits = unit.size
+                for r, c in unit.positions:
+                    if player.board[r][c]:
+                        player.board[r][c]["sunk"] = True
 
     def end_turn(self, player_id: str) -> dict:
         if self.phase != "combat" or self.current_turn != player_id:
@@ -332,6 +377,7 @@ class Game:
         player.units.clear()
         player.board = [[None] * BOARD_SIZE for _ in range(BOARD_SIZE)]
         player.shots = [[None] * BOARD_SIZE for _ in range(BOARD_SIZE)]
+        player.reveals.clear()
         player.fighters_moved.clear()
         player.has_attacked = False
         player.ready = False

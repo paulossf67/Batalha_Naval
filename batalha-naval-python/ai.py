@@ -16,21 +16,20 @@ from game_logic import Game, PlayerState, Unit, BOARD_SIZE, UNIT_DEFS
 
 
 class BattleshipAI:
-    def __init__(self, player_id: str = "ai"):
+    def __init__(self, player_id: str = "ai", difficulty: str = "normal"):
         self.player_id = player_id
+        self.difficulty = difficulty  # easy | normal | hard(usado só pela subclasse RL)
         # Células já atacadas (para não repetir)
         self.tried: Set[Tuple[int, int]] = set()
         # Hits ainda não resolvidos (navio não afundou)
         self.active_hits: List[Tuple[int, int]] = []
         # Direção atual de caça (quando há 2+ hits alinhados)
-        self.hunt_direction: Optional[Tuple[int, int]] = None  # (dr, dc)
         # Contador de turnos para decidir quando usar recon
         self.turn_count = 0
 
     def reset(self):
         self.tried.clear()
         self.active_hits.clear()
-        self.hunt_direction = None
         self.turn_count = 0
 
     # ------------------------------------------------------------------
@@ -134,6 +133,18 @@ class BattleshipAI:
         has_bomber = any(u.type == "bombardeiro" and not u.is_sunk for u in player.units)
         has_recon = any(u.type == "recon" and not u.is_sunk for u in player.units)
 
+        # 0) Fácil: metade dos tiros é aleatória, sem caçar nem usar reconhecimento
+        if self.difficulty == "easy" and random.random() < 0.5:
+            cell = self._random_untried(player)
+            if cell:
+                return {"attack_type": "shot", "row": cell[0], "col": cell[1]}
+
+        # 0.5) Reconhecimento achou unidade ainda não atingida → atira nela
+        if self.difficulty != "easy":
+            for (r, c), info in player.reveals.items():
+                if info.get("has_unit") and self._is_free(player, r, c):
+                    return {"attack_type": "shot", "row": r, "col": c}
+
         # 1) Se há hits ativos → modo HUNT
         if self.active_hits:
             target = self._hunt_target(player)
@@ -146,9 +157,9 @@ class BattleshipAI:
                 return {"attack_type": "shot", "row": target[0], "col": target[1]}
 
         # 2) Início de jogo ou pouca info → recon ocasional
-        if has_recon and self.turn_count <= 3 and random.random() < 0.4:
+        if has_recon and self.difficulty != "easy" and self.turn_count <= 3 and random.random() < 0.4:
             cell = self._random_untried(player)
-            if cell:
+            if cell and cell not in player.reveals:
                 return {"attack_type": "reveal", "row": cell[0], "col": cell[1]}
 
         # 3) Bombardeio oportunista (área com muitos candidatos)
@@ -189,57 +200,41 @@ class BattleshipAI:
                 elif shot.get("result") == "hit":
                     hits.append((r, c))
 
-        # Remove hits de navios já afundados (aproximação: se tem sunk perto, limpa)
-        # Mais simples: mantém apenas hits cujo unit ainda não está marcado como sunk
-        # Como não temos unit_id confiável em todos os casos, usamos: se qualquer sunk
-        # compartilhou tipo recente, limpamos. Por simplicidade mantemos hits não-sunk.
+        # Acertos de navios afundados já viram 'sunk' em shots, então basta filtrar
         self.active_hits = [h for h in hits if h not in sunk_cells]
 
-        # Se não há hits ativos, reseta direção
-        if not self.active_hits:
-            self.hunt_direction = None
-
     def _hunt_target(self, player: PlayerState) -> Optional[Tuple[int, int]]:
-        """Escolhe a melhor célula adjacente a um hit ativo."""
-        candidates = []
-
-        # Se temos direção estabelecida (2+ hits alinhados)
-        if len(self.active_hits) >= 2 and self.hunt_direction is None:
-            self.hunt_direction = self._infer_direction()
-
-        if self.hunt_direction and self.active_hits:
-            dr, dc = self.hunt_direction
-            # Estende nas duas pontas da linha
+        """Escolhe a melhor célula ao redor dos hits ativos."""
+        # Com 2+ hits alinhados, só estende a linha nas duas pontas
+        direction = self._infer_direction()
+        if direction:
+            dr, dc = direction
+            line = []
             for r, c in self.active_hits:
                 for sign in (1, -1):
                     nr, nc = r + dr * sign, c + dc * sign
                     if self._is_free(player, nr, nc):
-                        candidates.append((nr, nc))
+                        line.append((nr, nc))
+            if line:
+                return random.choice(list(set(line)))
 
-        # Sempre adiciona adjacentes ortogonais de todos os hits
+        candidates = set()
         for r, c in self.active_hits:
             for nr, nc in [(r-1, c), (r+1, c), (r, c-1), (r, c+1)]:
                 if self._is_free(player, nr, nc):
-                    candidates.append((nr, nc))
-
+                    candidates.add((nr, nc))
         if not candidates:
-            self.hunt_direction = None
             return self._parity_target(player)
-
-        # Remove duplicatas e escolhe aleatoriamente entre os candidatos
-        candidates = list(set(candidates))
-        return random.choice(candidates)
+        return random.choice(list(candidates))
 
     def _infer_direction(self) -> Optional[Tuple[int, int]]:
-        """Infere direção a partir de 2+ hits alinhados."""
-        if len(self.active_hits) < 2:
-            return None
-        # Pega os dois primeiros e vê se estão na mesma linha/coluna
-        (r1, c1), (r2, c2) = self.active_hits[0], self.active_hits[1]
-        if r1 == r2:
-            return (0, 1)  # horizontal
-        if c1 == c2:
-            return (1, 0)  # vertical
+        """Infere direção a partir de dois hits adjacentes."""
+        hits = set(self.active_hits)
+        for r, c in hits:
+            if (r, c + 1) in hits:
+                return (0, 1)
+            if (r + 1, c) in hits:
+                return (1, 0)
         return None
 
     def _parity_target(self, player: PlayerState) -> Optional[Tuple[int, int]]:

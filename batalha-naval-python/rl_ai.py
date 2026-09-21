@@ -278,8 +278,6 @@ class RLAgent:
                     grid[r, c] = 1.0
                 elif shot["result"] == "sunk":
                     grid[r, c] = 2.0
-                elif shot["result"] == "revealed":
-                    grid[r, c] = 0.5 if shot.get("has_unit") else -0.5
         return grid
 
     @staticmethod
@@ -388,7 +386,7 @@ class RLAgent:
     def load(self, path: str = MODEL_PATH) -> bool:
         if not os.path.exists(path):
             return False
-        data = torch.load(path, map_location=DEVICE, weights_only=False)
+        data = torch.load(path, map_location=DEVICE, weights_only=True)
         self.policy_net.load_state_dict(data["policy"])
         self.target_net.load_state_dict(data["target"])
         self.epsilon = data.get("epsilon", self.epsilon_end)
@@ -414,8 +412,6 @@ def train_self_play(
     agent = RLAgent()
     # Tenta continuar de checkpoint
     agent.load()
-
-    heuristic = BattleshipAI("trainer")
 
     wins = 0
     for ep in range(1, episodes + 1):
@@ -526,14 +522,13 @@ class RLBattleshipAI(BattleshipAI):
     """
 
     def __init__(self, player_id: str = "ai", model_path: str = MODEL_PATH):
-        super().__init__(player_id)
+        super().__init__(player_id, difficulty="hard")
         self.agent = RLAgent()
         loaded = self.agent.load(model_path)
         if not loaded:
             print("[RL] Nenhum modelo pré-treinado encontrado. Usando exploração alta.")
             print("[RL] Rode train_self_play() ou o botão de treino para aprender.")
-        # Em jogo real, usa política mais gulosa
-        self.agent.epsilon = max(0.08, self.agent.epsilon_end)
+        # Em jogo real a política é sempre gulosa (greedy=True em choose_attack)
 
     def choose_attack(self, game: Game) -> Optional[dict]:
         player = game.players.get(self.player_id)
@@ -549,13 +544,19 @@ class RLBattleshipAI(BattleshipAI):
         state = RLAgent.encode_state(player)
         mask = RLAgent.action_mask(player)
 
+        # Reconhecimento achou unidade ainda não atingida → atira nela
+        for (r, c), info in player.reveals.items():
+            if info.get("has_unit") and mask[RLAgent.cell_to_action(r, c)] > 0:
+                return {"attack_type": "shot", "row": r, "col": c}
+
         # Recon ocasional no início
         if has_recon and self.turn_count <= 2 and random.random() < 0.3:
             valid = np.where(mask > 0)[0]
             if len(valid):
                 a = int(random.choice(valid))
                 r, c = RLAgent.action_to_cell(a)
-                return {"attack_type": "reveal", "row": r, "col": c}
+                if (r, c) not in player.reveals:
+                    return {"attack_type": "reveal", "row": r, "col": c}
 
         # Célula escolhida pelo DQN
         action = self.agent.select_action(state, mask, greedy=True)
